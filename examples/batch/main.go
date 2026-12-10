@@ -36,4 +36,12 @@ func main() {
 	_ = batch.Commit()
 
 	// _ = batch.Put([]byte("name1"), []byte("lotusdb1")) // don't do this!!!
+
+	// if you want to give up a batch instead of committing it,
+	// call Rollback: its pending writes are discarded, nothing touches
+	// the WAL or the memtable, and the database lock is released so
+	// other writers can continue.
+	rollbackBatch := db.NewBatch(lotusdb.DefaultBatchOptions)
+	_ = rollbackBatch.Put([]byte("abandoned"), []byte("value"))
+	_ = rollbackBatch.Rollback()
 }

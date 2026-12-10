@@ -18,13 +18,19 @@ import (
 // Batch is not a transaction, it does not guarantee isolation.
 // But it can guarantee atomicity, consistency and durability(if the Sync options is true).
 //
-// You must call Commit method to commit the batch, otherwise the DB will be locked.
+// You must call Commit or Rollback when you are done with the batch,
+// otherwise the DB will be locked. Rollback discards every pending write:
+// nothing is appended to the WAL and nothing is applied to the memtable,
+// and the lock held by the batch is released so other writers can proceed.
+// Neither Commit nor Rollback can be used again once the batch has finished,
+// and calling Rollback more than once is safe and does not affect other batches.
 type Batch struct {
 	db            *DB
 	pendingWrites map[string]*LogRecord
 	options       BatchOptions
 	mu            sync.RWMutex
 	committed     bool
+	rolledBack    bool
 	batchID       *snowflake.Node
 }
 
@@ -75,6 +81,23 @@ func (b *Batch) reset() {
 	b.db = nil
 	b.pendingWrites = nil
 	b.committed = false
+	b.rolledBack = false
+}
+
+// finished reports whether the batch has already been committed or rolled back.
+// A finished batch can never publish its pending writes again.
+// It must be called with b.mu held.
+func (b *Batch) finished() bool {
+	return b.committed || b.rolledBack
+}
+
+// finishedErr returns the error describing why the batch can no longer be used.
+// It must be called with b.mu held.
+func (b *Batch) finishedErr() error {
+	if b.committed {
+		return ErrBatchCommitted
+	}
+	return ErrBatchRolledBack
 }
 
 func (b *Batch) lock() {
@@ -106,13 +129,16 @@ func (b *Batch) Put(key []byte, value []byte) error {
 	}
 
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finished() {
+		return b.finishedErr()
+	}
 	// write to pendingWrites
 	b.pendingWrites[string(key)] = &LogRecord{
 		Key:   key,
 		Value: value,
 		Type:  LogRecordNormal,
 	}
-	b.mu.Unlock()
 
 	return nil
 }
@@ -126,9 +152,14 @@ func (b *Batch) Get(key []byte) ([]byte, error) {
 		return nil, ErrDBClosed
 	}
 
+	b.mu.RLock()
+	if b.finished() {
+		err := b.finishedErr()
+		b.mu.RUnlock()
+		return nil, err
+	}
 	// get from pendingWrites
 	if b.pendingWrites != nil {
-		b.mu.RLock()
 		if record := b.pendingWrites[string(key)]; record != nil {
 			if record.Type == LogRecordDeleted {
 				b.mu.RUnlock()
@@ -137,8 +168,8 @@ func (b *Batch) Get(key []byte) ([]byte, error) {
 			b.mu.RUnlock()
 			return record.Value, nil
 		}
-		b.mu.RUnlock()
 	}
+	b.mu.RUnlock()
 
 	// get from memtables
 	tables := b.db.getMemTables()
@@ -193,11 +224,14 @@ func (b *Batch) Delete(key []byte) error {
 	}
 
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finished() {
+		return b.finishedErr()
+	}
 	b.pendingWrites[string(key)] = &LogRecord{
 		Key:  key,
 		Type: LogRecordDeleted,
 	}
-	b.mu.Unlock()
 
 	return nil
 }
@@ -211,15 +245,20 @@ func (b *Batch) Exist(key []byte) (bool, error) {
 		return false, ErrDBClosed
 	}
 
+	b.mu.RLock()
+	if b.finished() {
+		err := b.finishedErr()
+		b.mu.RUnlock()
+		return false, err
+	}
 	// check if the key exists in pendingWrites
 	if b.pendingWrites != nil {
-		b.mu.RLock()
 		if record := b.pendingWrites[string(key)]; record != nil {
 			b.mu.RUnlock()
 			return record.Type != LogRecordDeleted, nil
 		}
-		b.mu.RUnlock()
 	}
+	b.mu.RUnlock()
 
 	// get from memtables
 	tables := b.db.getMemTables()
@@ -254,35 +293,72 @@ func (b *Batch) Exist(key []byte) (bool, error) {
 // It will iterate the pendingWrites and write the data to the database,
 // then write a record to indicate the end of the batch to guarantee atomicity.
 // Finally, it will write the index.
+//
+// A batch that has already been committed or rolled back can not be committed again,
+// and the lock it holds is not touched by such a rejected call.
 func (b *Batch) Commit() error {
-	defer b.unlock()
 	if b.db.closed {
+		// keep the historical behavior: closing through Commit releases the lock.
+		b.unlock()
 		return ErrDBClosed
-	}
-
-	if b.options.ReadOnly || len(b.pendingWrites) == 0 {
-		return nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// check if committed
-	if b.committed {
-		return ErrBatchCommitted
+	// check if the batch has already finished.
+	// this must run before any early return that releases the database lock,
+	// otherwise committing a finished batch again would unlock it twice.
+	if b.finished() {
+		// the lock has already been released by Commit or Rollback, do not unlock again
+		return b.finishedErr()
+	}
+
+	if b.options.ReadOnly || len(b.pendingWrites) == 0 {
+		b.unlock()
+		return nil
 	}
 
 	// wait for memtable space
 	if err := b.db.waitMemtableSpace(); err != nil {
+		b.unlock()
 		return err
 	}
 	batchID := b.batchID.Generate()
 	// call memtable put batch
 	err := b.db.activeMem.putBatch(b.pendingWrites, batchID, b.options.WriteOptions)
 	if err != nil {
+		b.unlock()
 		return err
 	}
 
 	b.committed = true
+	b.unlock()
+	return nil
+}
+
+// Rollback abandons the batch and releases the database lock it acquired in NewBatch.
+// All pending writes are simply discarded: they are never appended to the WAL and
+// never applied to the visible memtable, so independent batches are able to commit
+// afterwards and observers can never read the abandoned data.
+//
+// After Rollback returns the batch is finished and can no longer publish its writes;
+// Put, Delete, Get, Exist and Commit on it return an error. Calling Rollback more
+// than once, or on an already committed batch, is harmless and does not affect any
+// other batch or transaction. Read-only batches can be rolled back as well.
+func (b *Batch) Rollback() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// the batch has already been committed or rolled back,
+	// its lock has already been released, so there is nothing to do.
+	if b.finished() {
+		return b.finishedErr()
+	}
+
+	// discard the pending writes, they must never become visible.
+	b.pendingWrites = nil
+	b.rolledBack = true
+	b.unlock()
 	return nil
 }
