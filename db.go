@@ -703,6 +703,12 @@ func (db *DB) Compact() error {
 				}
 
 				record := decodeValueLogRecord(chunk)
+				if record == nil {
+					// the value log tail is truncated or corrupted, stop iterating
+					// this partition instead of dereferencing an invalid record.
+					_ = newVlogFile.Delete()
+					return ErrValueLogCorrupted
+				}
 				var hashTableKeyPos *KeyPosition
 				var matchKey func(diskhash.Slot) (bool, error)
 				if db.options.IndexType == Hash {
@@ -811,6 +817,12 @@ func (db *DB) CompactWithDeprecatedtable() error {
 				}
 
 				record := decodeValueLogRecord(chunk)
+				if record == nil {
+					// the value log tail is truncated or corrupted, stop iterating
+					// this partition instead of dereferencing an invalid record.
+					_ = newVlogFile.Delete()
+					return ErrValueLogCorrupted
+				}
 				if !db.vlog.isDeprecated(part, record.uid) {
 					// not find old uuid in dptable, we add it to validRecords.
 					validRecords = append(validRecords, record)
@@ -888,6 +900,7 @@ func (db *DB) rewriteValidRecords(walFile *wal.WAL, validRecords []*ValueLogReco
 		positions[i] = &KeyPosition{
 			key:       validRecords[i].key,
 			partition: uint32(part),
+			uid:       validRecords[i].uid,
 			position:  walChunkPosition,
 		}
 	}

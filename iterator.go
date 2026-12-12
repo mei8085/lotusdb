@@ -3,6 +3,7 @@ package lotusdb
 import (
 	"bytes"
 	"container/heap"
+	"errors"
 
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/rosedblabs/wal"
@@ -133,6 +134,11 @@ func (mi *Iterator) Value() []byte {
 		keyPos.position = wal.DecodeChunkPosition(topIter.iter.Value().([]byte))
 		record, err := mi.db.vlog.read(keyPos)
 		if err != nil {
+			if errors.Is(err, ErrValueLogCorrupted) {
+				// the value log tail was truncated or corrupted, do not crash
+				// on a stale index position.
+				return nil
+			}
 			panic(err)
 		}
 		return record.value

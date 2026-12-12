@@ -12,4 +12,8 @@ var (
 	ErrDBDirectoryISEmpty            = errors.New("the database directory path can not be empty")
 	ErrWaitMemtableSpaceTimeOut      = errors.New("wait memtable space timeout, try again later")
 	ErrDBIteratorUnsupportedTypeHASH = errors.New("hash index does not support iterator")
+	// ErrValueLogCorrupted is returned when a record can not be safely read from
+	// the value log, for example because the value log was truncated or its tail
+	// was corrupted. It is a controlled error instead of a panic.
+	ErrValueLogCorrupted = errors.New("the value log record is corrupted or truncated")
 )

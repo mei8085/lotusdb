@@ -1,6 +1,7 @@
 package lotusdb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -79,13 +80,44 @@ func openValueLog(options valueLogOptions) (*valueLog, error) {
 }
 
 // read the value log record from the specified position.
-func (vlog *valueLog) read(pos *KeyPosition) (*ValueLogRecord, error) {
+//
+// The position may be stale, for example because the value log has been
+// truncated or corrupted after the index was persisted, and the bytes at that
+// position may no longer form a valid record. In that case a controlled
+// ErrValueLogCorrupted error is returned instead of panicking or silently
+// returning a value that belongs to a different record.
+func (vlog *valueLog) read(pos *KeyPosition) (record *ValueLogRecord, err error) {
+	if pos == nil || pos.position == nil {
+		return nil, ErrValueLogCorrupted
+	}
+
+	// The underlying wal does not validate chunk headers against the actual
+	// segment size, so reading a partially overwritten location may panic with
+	// an out-of-range slice. Contain it here.
+	defer func() {
+		if r := recover(); r != nil {
+			record, err = nil, ErrValueLogCorrupted
+		}
+	}()
+
 	buf, err := vlog.walFiles[pos.partition].Read(pos.position)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrValueLogCorrupted, err)
 	}
-	log := decodeValueLogRecord(buf)
-	return log, nil
+	record = decodeValueLogRecord(buf)
+	if record == nil {
+		return nil, ErrValueLogCorrupted
+	}
+	// Make sure the bytes at the position still belong to the record the
+	// index points to, otherwise a stale position could expose another
+	// record written after the value log was truncated.
+	if !bytes.Equal(record.key, pos.key) {
+		return nil, ErrValueLogCorrupted
+	}
+	if pos.uid != uuid.Nil && record.uid != pos.uid {
+		return nil, ErrValueLogCorrupted
+	}
+	return record, nil
 }
 
 // write the value log record to the value log, it will be separated to several partitions

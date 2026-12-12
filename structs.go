@@ -129,25 +129,40 @@ func encodeValueLogRecord(record *ValueLogRecord) []byte {
 	return buf
 }
 
+// decodeValueLogRecord decodes a value log record from the given byte slice.
+//
+// The buffer may come from a value log whose tail was truncated or corrupted,
+// so every length is validated before it is used for slicing. A malformed
+// buffer results in a nil record instead of an out-of-range panic.
 func decodeValueLogRecord(buf []byte) *ValueLogRecord {
-	keySize := 4
-	index := 0
-	var uid uuid.UUID
-	uidBytes := buf[:len(uid)]
-	err := uid.UnmarshalBinary(uidBytes)
-	if err != nil {
+	const keySizeLen = 4
+	uidLen := len(uuid.UUID{})
+
+	// the buffer must at least contain the uuid and the key length.
+	if len(buf) < uidLen+keySizeLen {
 		return nil
 	}
-	index += len(uid)
 
-	keyLen := (int)(binary.LittleEndian.Uint32(buf[index : index+keySize]))
-	index += keySize
+	var uid uuid.UUID
+	if err := uid.UnmarshalBinary(buf[:uidLen]); err != nil {
+		return nil
+	}
+	index := uidLen
+
+	keyLen := int(binary.LittleEndian.Uint32(buf[index : index+keySizeLen]))
+	index += keySizeLen
+
+	// the declared key length must fit into the remaining buffer,
+	// otherwise the record was truncated or the header is corrupted.
+	if keyLen < 0 || keyLen > len(buf)-index {
+		return nil
+	}
 
 	key := make([]byte, keyLen)
 	copy(key, buf[index:index+keyLen])
 	index += keyLen
 
-	value := make([]byte, len(buf)-len(uid)-keyLen-keySize)
+	value := make([]byte, len(buf)-index)
 	copy(value, buf[index:])
 
 	return &ValueLogRecord{uid: uid, key: key, value: value}
